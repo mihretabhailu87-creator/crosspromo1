@@ -1,5 +1,5 @@
 .github
-crosspromo-tests
-js
-
+crosspromo-tests/node_modules/
+crosspromo-tests/cache/
+crosspromo-tests/artifacts/
 

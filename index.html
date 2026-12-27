@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CrossPromo</title> <link rel="stylesheet" href="crosspromoStyle.css">
+</head><body>
+<header><h1>CrossPromo</h1><p>Local shops send each other customers, with a shared record</p></header>
+<main>
+<div id="msg" role="status" aria-live="polite">Connect your wallet to start.</div>
+<section><label for="addr">Contract address</label><input id="addr" value="0x4EBC4dDfe49eBCa61e751FD287570FDAdC756E91" autocomplete="off"><button id="connect">Connect wallet</button></section>
+<nav role="tablist" aria-label="Sections"><button class="on" role="tab" aria-selected="true" aria-controls="admin" data-t="admin">Admin</button><button role="tab" aria-selected="false" aria-controls="send" data-t="send">Sending shop</button><button role="tab" aria-selected="false" aria-controls="recv" data-t="recv">Receiving shop</button></nav>
+<div class="tab on" id="admin" role="tabpanel"><section><h2>Approve a shop</h2><p class="hint">Use the admin account.</p><label for="shop">Shop wallet address</label><input id="shop" placeholder="0x..." autocomplete="off"><button id="approve">Approve shop</button></section></div>
+<div class="tab" id="send" role="tabpanel"><section><h2>Give a customer a code</h2><p class="hint">Use the sending shop's account.</p><label for="cid1">Campaign number</label><input id="cid1" type="number" min="1" step="1" placeholder="1"><button id="issue">Create customer code</button><div id="code" aria-live="polite"></div><hr><label for="old">Cancel a lost code</label><input id="old" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" autocomplete="off"><button id="cancel" class="plain">Cancel code</button></section></div>
+<div class="tab" id="recv" role="tabpanel"><section><h2>Confirm a visit</h2><p class="hint">Use the receiving shop's account.</p><label for="entered">Customer's code</label><input id="entered" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" autocomplete="off"><button id="confirm">Confirm referral</button></section>
+<section><h2>New campaign</h2><label for="source">Partner shop wallet address</label><input id="source" placeholder="0x..." autocomplete="off"><label for="limit">Referral limit</label><input id="limit" type="number" min="1" step="1" placeholder="2"><label for="days">Days valid</label><input id="days" type="number" min="1" step="1" placeholder="30"><button id="create">Create campaign</button></section></div>
+<section><h2>Shared history</h2><ul id="history"></ul><button id="refresh" class="plain">Refresh</button></section>
+</main>
+<script src="vendor/ethers.umd.min.js"></script>
+<script>
+
+const abi=["function approveShop(address)","function createCampaign(address,uint256,uint256)","function issue(uint256,bytes32)","function cancel(uint256,bytes32)","function confirm(uint256,string)",
+"event ShopApproved(address shop)","event CampaignCreated(uint256 id,address source,address target,uint256 limit,uint256 expiry)","event Issued(uint256 id,bytes32 codeHash)","event Confirmed(uint256 id,bytes32 codeHash)","event Cancelled(uint256 id,bytes32 codeHash)"];
+const $=id=>document.getElementById(id),
+  say=(t,k="")=>{$("msg").textContent=t;$("msg").className=k},
+  v=id=>$(id).value.trim(),
+  SEPOLIA="0xaa36a7";
+let c=null, provider=null, connecting=false, issued=[];
+
+// SHOP NAMES: replace each address with the full wallet address of the shop
+const SHOPS={
+  "PASTE_SHOP_A_ADDRESS":"Coffee Shop",
+  "PASTE_SHOP_B_ADDRESS":"Print Shop"
+};
+const shopName=a=>{
+  const hit=Object.entries(SHOPS).find(([k])=>k.toLowerCase()===String(a).toLowerCase());
+  return hit?hit[1]:String(a).slice(0,8);
+};
+
+function fmt(hex){return hex.match(/.{1,4}/g).join("-")}
+function fullCode(s){
+  const t=s.trim().toUpperCase().replace(/[\s-]/g,"");
+  return /^[0-9A-F]{32}$/.test(t)?fmt(t):null;
+}
+function errText(e){
+  if(e?.code==="ACTION_REJECTED"||e?.code===4001) return "Transaction rejected in your wallet.";
+  if(e?.code==="CALL_EXCEPTION") return e.reason||"The contract rejected this. Check the account, code, limit and expiry.";
+  if(e?.code==="INSUFFICIENT_FUNDS") return "Not enough Sepolia ETH to pay for gas.";
+  return e?.shortMessage||e?.reason||e?.message||String(e);
+}
+function requireAddress(val,name){if(!ethers.isAddress(val)) throw Error("Enter a valid "+name+" (0x + 40 hex characters).");return ethers.getAddress(val)}
+function requirePositiveInt(id,name){const n=Number(v(id));if(!Number.isInteger(n)||n<1) throw Error(name+" must be a whole number of 1 or more.");return n}
+
+async function ensureSepolia(){
+  try{await window.ethereum.request({method:"wallet_switchEthereumChain",params:[{chainId:SEPOLIA}]})}
+  catch(e){
+    if(e?.code!==4902) throw e;
+    await window.ethereum.request({method:"wallet_addEthereumChain",params:[{
+      chainId:SEPOLIA,chainName:"Sepolia",nativeCurrency:{name:"Sepolia Ether",symbol:"ETH",decimals:18},
+      rpcUrls:["https://rpc.sepolia.org"],blockExplorerUrls:["https://sepolia.etherscan.io"]}]});
+  }
+}
+async function connect(){
+  if(connecting) return;
+  connecting=true;
+  c=null; provider=null;
+  try{
+    if(!window.ethereum) throw Error("Install MetaMask first.");
+    const addr=v("addr");
+    if(!ethers.isAddress(addr)) throw Error("Paste the contract address.");
+    await ensureSepolia();
+    provider=new ethers.BrowserProvider(window.ethereum);
+    const net=await provider.getNetwork();
+    if(net.chainId!==11155111n) throw Error("Switch MetaMask to Sepolia (chain 11155111).");
+    if(await provider.getCode(addr)==="0x") throw Error("No contract at this address on network "+net.chainId+". Sepolia is 11155111.");
+    const signer=await provider.getSigner();
+    c=new ethers.Contract(ethers.getAddress(addr),abi,signer);
+    try{localStorage.setItem("crosspromo.addr",addr)}catch{}
+    say("Connected: "+signer.address);
+    await history();
+  } finally { connecting=false; }
+}
+async function send(fn,args,done){
+  if(!c) throw Error("Connect your wallet first.");
+  say("Confirm in your wallet, then wait...");
+  const tx=await c[fn](...args); await tx.wait();
+  say(done,"good");
+  await history().catch(e=>say(done+" (History refresh failed: "+errText(e)+")",""));
+}
+async function history(){
+  if(!c) return;
+  const latest=await provider.getBlockNumber();
+  const CHUNK=2000, SPAN=50000, ranges=[];
+  for(let hi=latest;hi>latest-SPAN&&hi>=0;hi-=CHUNK) ranges.push([Math.max(0,hi-CHUNK+1),hi]);
+  const logs=[]; let ok=0;
+  for(let i=0;i<ranges.length;i+=5){
+    const res=await Promise.allSettled(ranges.slice(i,i+5).map(([lo,hi])=>c.queryFilter("*",lo,hi)));
+    res.forEach(r=>{if(r.status==="fulfilled"){ok++;logs.push(...r.value)}});
+  }
+  if(!ok) throw Error("Could not read history from the RPC. Try Refresh.");
+  logs.sort((a,b)=>(b.blockNumber-a.blockNumber)||(b.index-a.index));
+  const route={};
+  logs.forEach(l=>{if(l.fragment?.name==="CampaignCreated") route[l.args.id]=shopName(l.args.source)+" → "+shopName(l.args.target)});
+  const me=(await c.runner.getAddress()).toLowerCase();
+  const adm=new ethers.Contract(c.target,["function admin() view returns (address)","function campaigns(uint256) view returns (address source,address target,uint256 limit,uint256 used,uint256 expiry)"],provider);
+  const isAdmin=(await adm.admin()).toLowerCase()===me;
+  const ids=[...new Set(logs.filter(l=>l.args?.id!==undefined).map(l=>Number(l.args.id)))], ok2=new Set();
+  for(const id of ids){const x=await adm.campaigns(id); if([x.source,x.target].some(a=>a.toLowerCase()===me)) ok2.add(id)}
+  const mineOnly=l=>isAdmin||(l.args.id!==undefined?ok2.has(Number(l.args.id)):String(l.args.shop).toLowerCase()===me);
+  const items=logs.filter(l=>l.fragment&&mineOnly(l)).map(l=>{
+    const a=l.args, li=document.createElement("li"), n=l.fragment.name;
+    li.textContent = n==="ShopApproved" ? "Shop approved: "+shopName(a.shop)
+      : n==="CampaignCreated" ? "Campaign "+a.id+" ("+route[a.id]+") created, limit "+a.limit
+      : "Campaign "+a.id+" ("+(route[a.id]||"unknown shops")+"): "+n.toLowerCase()+" ("+String(a.codeHash||"").slice(0,10)+")";
+    return li;
+  });
+  if(!items.length){const li=document.createElement("li");li.textContent="No activity found in the recent history window.";items.push(li)}
+  $("history").replaceChildren(...items);
+}
+function newCode(){
+  const hex=[...crypto.getRandomValues(new Uint8Array(16))].map(b=>b.toString(16).padStart(2,"0")).join("").toUpperCase();
+  return fmt(hex);
+}
+function copyText(t){
+  if(navigator.clipboard && window.isSecureContext){
+    return navigator.clipboard.writeText(t).catch(()=>legacyCopy(t));
+  }
+  return legacyCopy(t);
+}
+function legacyCopy(t){
+  const ta=document.createElement("textarea");
+  ta.value=t; ta.setAttribute("readonly","");
+  ta.style.position="fixed"; ta.style.opacity="0"; ta.style.left="-9999px";
+  document.body.appendChild(ta);
+  ta.focus(); ta.select(); ta.setSelectionRange(0,t.length);
+  let ok=false;
+  try{ ok=document.execCommand("copy"); }catch{}
+  ta.remove();
+  return ok?Promise.resolve():Promise.reject(Error("copy blocked"));
+}
+function renderCodes(){
+  $("code").replaceChildren(...issued.map(x=>{
+    const b=document.createElement("button"); b.type="button"; b.className="plain";
+    b.textContent=x.code; b.title="Campaign "+x.cid+", click to copy";
+    b.onclick=()=>copyText(x.code).then(()=>say("Copied "+x.code,"good"),()=>say("Copy blocked by the browser. Select the code and copy it manually.","bad"));
+    return b;
+  }));
+}
+const on=(id,f)=>$(id).onclick=async ev=>{
+  const btn=ev?.currentTarget;
+  if(btn?.disabled) return;
+  if(btn) btn.disabled=true;
+  try{await f()}catch(e){say(errText(e),"bad")}
+  finally{if(btn) btn.disabled=false}
+};
+on("connect",connect);
+on("approve",()=>send("approveShop",[requireAddress(v("shop"),"shop wallet address")],"Shop approved"));
+on("create",()=>{
+  const source=requireAddress(v("source"),"partner shop wallet address");
+  const limit=requirePositiveInt("limit","Referral limit"), days=requirePositiveInt("days","Days valid");
+  return send("createCampaign",[source,limit,days],"Campaign created. See its number in the history.");
+});
+on("issue",async()=>{
+  const cid=requirePositiveInt("cid1","Campaign number");
+  const code=newCode();
+  await send("issue",[cid,ethers.id(code)],"Code registered. Give it to the customer.");
+  issued.unshift({cid,code:cid+":"+code}); renderCodes();
+});
+on("cancel",()=>{
+  const cid=requirePositiveInt("cid1","Campaign number");
+  const code=fullCode(v("old"));
+  if(!code) throw Error("Code must be 32 hex characters (8 groups of 4).");
+  return send("cancel",[cid,ethers.id(code)],"Code cancelled");
+});
+on("confirm",async()=>{
+  const [num,rest]=v("entered").split(":");
+  const cid=Number(num), code=rest&&fullCode(rest);
+  if(!Number.isInteger(cid)||cid<1||!code) throw Error("Enter the whole code, including the number before the colon.");
+  await send("confirm",[cid,code],"Referral confirmed!");
+  const read=new ethers.Contract(c.target,["function campaigns(uint256) view returns (address source,address target,uint256 limit,uint256 used,uint256 expiry)"],provider);
+  say("Referral confirmed! Sent by "+shopName((await read.campaigns(cid)).source),"good");
+});
+on("refresh",async()=>{if(!c) throw Error("Connect your wallet first.");await history()});
+try{const saved=localStorage.getItem("crosspromo.addr"); if(saved) $("addr").value=saved}catch{}
+if(window.ethereum?.on){
+  window.ethereum.on("accountsChanged",()=>{if(c) connect().catch(e=>say(errText(e),"bad"))});
+  window.ethereum.on("chainChanged",()=>{if(c) connect().catch(e=>say(errText(e),"bad"))});
+}
+document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>document.querySelectorAll("nav button,.tab").forEach(e=>{
+  const active=e===b||e.id===b.dataset.t;
+  e.classList.toggle("on",active);
+  if(e.tagName==="BUTTON") e.setAttribute("aria-selected",active);
+}));
+// PHONE: offer to open this page inside the MetaMask app
+if(!window.ethereum){
+  const a=document.createElement("a");
+  a.href="https://metamask.app.link/dapp/"+location.host+location.pathname;
+  a.textContent="Open in MetaMask app";
+  a.style.cssText="display:block;text-align:center;padding:12px;margin-top:8px;border-radius:10px;background:#f6851b;color:#fff;font-weight:600;text-decoration:none";
+  $("connect").after(a);
+}
+// ROLES: show each wallet only its own tabs
+new MutationObserver(async()=>{
+  const text=$("msg").textContent;
+  if(!c||!text.startsWith("Connected: ")) return;
+  const me=text.slice(11,53);
+  const who=new ethers.Contract(c.target,["function admin() view returns (address)","function isShop(address) view returns (bool)"],provider);
+  const isAdmin=(await who.admin()).toLowerCase()===me.toLowerCase();
+  const isShop=await who.isShop(me);
+  const allowed=[...(isAdmin?["admin"]:[]),...(isShop?["send","recv"]:[])];
+  document.querySelectorAll("nav button").forEach(b=>b.style.display=allowed.includes(b.dataset.t)?"":"none");
+  document.querySelectorAll(".tab").forEach(t=>t.style.display=allowed.includes(t.id)?"":"none");
+  document.querySelector("nav").style.display=allowed.length?"":"none";
+  if(allowed.length) document.querySelector('nav button[data-t="'+allowed[0]+'"]').click();
+  document.querySelectorAll(".tab").forEach(t=>t.style.display=t.classList.contains("on")&&allowed.includes(t.id)?"":"none");
+  document.querySelectorAll("nav button").forEach(b=>{if(!b.dataset.fixed){b.dataset.fixed=1;b.addEventListener("click",()=>document.querySelectorAll(".tab").forEach(t=>t.style.display=""))}});
+  if(!allowed.length) say("Connected: "+me+". This shop is not approved yet.");
+}).observe($("msg"),{childList:true});
+// LEADERBOARD: confirmed customers sent by each shop or agent
+const board=document.createElement("section");
+board.innerHTML='<h2>Top referrers</h2><ul></ul>';
+$("history").closest("section").before(board);
+new MutationObserver(async()=>{
+  if(!c) return;
+  const read=new ethers.Contract(c.target,["function campaignCount() view returns (uint256)","function campaigns(uint256) view returns (address source,address target,uint256 limit,uint256 used,uint256 expiry)"],provider);
+  const n=Number(await read.campaignCount()), totals={};
+  for(let i=1;i<=n;i++){
+    const x=await read.campaigns(i);
+    totals[x.source]=(totals[x.source]||0)+Number(x.used);
+  }
+  board.querySelector("ul").replaceChildren(...Object.entries(totals).sort((a,b)=>b[1]-a[1]).map(([who,count],i)=>{
+    const li=document.createElement("li");
+    li.textContent=(i+1)+". "+shopName(who)+": "+count+" confirmed";
+    return li;
+  }));
+}).observe($("history"),{childList:true});
+// COMMISSION VIEW: relabel the page and show commission owed
+const RATE=50; // agreed birr per confirmed client (not stored on-chain)
+const setText=(sel,text)=>{const el=document.querySelector(sel); if(el) el.textContent=text};
+setText("header p","A shared record of referral commissions");
+setText('[data-t="send"]',"Agent");
+setText('[data-t="recv"]',"Company");
+setText("#admin h2","Approve an agent or company");
+setText('label[for="shop"]',"Wallet address");
+setText("#approve","Approve");
+setText("#send h2","Give a client a code");
+setText("#send .hint","Use the agent's account.");
+setText("#issue","Create client code");
+setText("#recv h2","Confirm a client");
+setText("#recv .hint","Use the company's account.");
+setText('label[for="entered"]',"Client's code");
+setText("#confirm","Confirm client");
+setText('label[for="source"]',"Agent wallet address");
+setText('label[for="limit"]',"Maximum clients");
+setText("#create","Create agreement");
+const boardList=board.querySelector("ul");
+board.querySelector("h2").textContent="Commission owed ("+RATE+" birr per confirmed client)";
+new MutationObserver(()=>{
+  boardList.querySelectorAll("li").forEach(li=>{
+    const m=li.textContent.match(/: (\d+) confirmed$/);
+    if(m) li.textContent+=" = "+(m[1]*RATE)+" birr owed";
+  });
+}).observe(boardList,{childList:true});
+// MY RESULTS: numbers for the connected wallet only
+const mine=document.createElement("section");
+mine.style.display="none";
+mine.innerHTML='<h2>My results</h2><p></p><p></p>';
+document.querySelector("nav").before(mine);
+new MutationObserver(async()=>{
+  if(!c) return;
+  const me=(await c.runner.getAddress()).toLowerCase();
+  const read=new ethers.Contract(c.target,["function campaignCount() view returns (uint256)","function campaigns(uint256) view returns (address source,address target,uint256 limit,uint256 used,uint256 expiry)"],provider);
+  const n=Number(await read.campaignCount());
+  let sent=0, received=0, involved=false;
+  for(let i=1;i<=n;i++){
+    const x=await read.campaigns(i);
+    if(x.source.toLowerCase()===me){sent+=Number(x.used);involved=true}
+    if(x.target.toLowerCase()===me){received+=Number(x.used);involved=true}
+  }
+  const lines=mine.querySelectorAll("p");
+  lines[0].textContent="Clients who used my codes: "+sent;
+  lines[1].textContent="Clients I confirmed: "+received;
+  mine.style.display=involved?"":"none";
+}).observe($("history"),{childList:true});
+// AGENT REPORT: confirmed / issued = birr owed
+board.style.display="none";
+const report=document.createElement("section");
+report.innerHTML='<h2>Agent report (confirmed / issued)</h2><ul></ul>';
+board.before(report);
+new MutationObserver(async()=>{
+  if(!c) return;
+  const read=new ethers.Contract(c.target,["function campaignCount() view returns (uint256)","function campaigns(uint256) view returns (address source,address target,uint256 limit,uint256 used,uint256 expiry)","event Issued(uint256 id,bytes32 codeHash)"],provider);
+  const n=Number(await read.campaignCount()), agentOf={}, totals={};
+  const me=(await c.runner.getAddress()).toLowerCase();
+  const boss=new ethers.Contract(c.target,["function admin() view returns (address)"],provider);
+  const isAdmin=(await boss.admin()).toLowerCase()===me;
+  for(let i=1;i<=n;i++){
+    const x=await read.campaigns(i);
+    if(!isAdmin&&x.source.toLowerCase()!==me&&x.target.toLowerCase()!==me) continue;
+    agentOf[i]=x.source;
+    totals[x.source]=totals[x.source]||{confirmed:0,issued:0};
+    totals[x.source].confirmed+=Number(x.used);
+  }
+  const latest=await provider.getBlockNumber();
+  for(let hi=latest;hi>=0&&hi>latest-50000;hi-=2000){
+    const logs=await read.queryFilter("Issued",Math.max(0,hi-1999),hi);
+    logs.forEach(l=>{const t=totals[agentOf[Number(l.args.id)]]; if(t) t.issued++});
+  }
+  report.querySelector("ul").replaceChildren(...Object.entries(totals).sort((a,b)=>b[1].confirmed-a[1].confirmed).map(([who,t])=>{
+    const li=document.createElement("li");
+    li.textContent=shopName(who)+": "+t.confirmed+" / "+t.issued+" = "+(t.confirmed*RATE)+" birr owed";
+    return li;
+  }));
+}).observe($("history"),{childList:true});
+</script>
+</body></html>
